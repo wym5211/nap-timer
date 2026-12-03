@@ -8,12 +8,14 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,7 +28,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.shadows.ShadowAlarmManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -37,10 +38,10 @@ class NapAlarmTest {
     private fun alarms(context: Context) = shadowOf(context.getSystemService(AlarmManager::class.java))
 
     @Before
-    fun grantExactAlarmPermission() {
-        // SDK 31+ 的 ShadowAlarmManager 默认拒绝精确闹钟；正常调度路径需要先授权限。
-        ShadowAlarmManager.setCanScheduleExactAlarms(true)
-    }
+    fun setUp() = resetNapTestState(RuntimeEnvironment.getApplication())
+
+    @After
+    fun tearDown() = resetNapTestState(RuntimeEnvironment.getApplication())
 
     @Test
     fun silentNapHasAStopNotificationUntilStopped() = runBlocking {
@@ -326,5 +327,154 @@ class NapAlarmTest {
 
         NapAlarm.stop(context, "wake")
         assertFalse(NapScreenWake.isHeld())
+    }
+
+    @Test
+    fun startWithSoundLaunchesAudioServiceAndKeepsAlarmIfServiceBlocked() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        assertNull(NapAlarm.start(context, 15, true, "rain"))
+        val started = shadowOf(context).nextStartedService
+        assertNotNull(started)
+        assertEquals(NapAudioService::class.java.name, started!!.component?.className)
+        assertFalse(started.getBooleanExtra(NapAudioService.EXTRA_RINGING, true))
+        val firstId = NapStore(context).current().id
+        assertEquals("已有进行中的午睡", NapAlarm.start(context, 15, true, "rain")?.message)
+        NapAlarm.stop(context, firstId)
+
+        val blockedContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? =
+                throw IllegalStateException("blocked")
+        }
+        val problem = NapAlarm.start(blockedContext, 15, true, "rain")
+        assertEquals("闹钟已设置，但助眠音乐无法启动", problem?.message)
+        assertEquals(NapStatus.ACTIVE, NapStore(context).current().status)
+        assertEquals(1, alarms(context).scheduledAlarms.size)
+        NapAlarm.stop(context, NapStore(context).current().id)
+    }
+
+    @Test
+    fun scheduleRuntimeFailureRollsBackSessionAndAlarm() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        var alarmChecks = 0
+        val failingScheduleContext = object : ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? {
+                if (name == Context.ALARM_SERVICE) {
+                    alarmChecks++
+                    // 第 1 次在 canSchedule(context) 正常返回，第 2 次在 schedule() 抛出 RuntimeException 模拟排钟失败，后续 cancel() 正常。
+                    if (alarmChecks == 2) return null
+                }
+                return super.getSystemService(name)
+            }
+        }
+        val problem = NapAlarm.start(failingScheduleContext, 20, false, "calm")
+        assertEquals("设置闹钟失败，请重试", problem?.message)
+        assertEquals(NapStatus.IDLE, NapStore(context).current().status)
+        assertEquals(0, alarms(context).scheduledAlarms.size)
+    }
+
+    @Test
+    fun ringIgnoresStaleIdAndStopsOldSleepServiceBeforeFallback() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare("current", 20, true, "calm", 1_000, 1_000)
+        assertTrue(store.activate("current"))
+
+        NapAlarm.ring(context, "old-id")
+        assertFalse("旧 id 响铃不得获取唤醒锁", NapScreenWake.isHeld())
+        assertEquals(NapStatus.ACTIVE, store.current().status)
+
+        var stoppedService = false
+        val brokenContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? =
+                throw IllegalStateException("blocked")
+
+            override fun stopService(name: Intent): Boolean {
+                if (name.component?.className == NapAudioService::class.java.name) stoppedService = true
+                return super.stopService(name)
+            }
+        }
+        NapAlarm.ring(brokenContext, "current")
+        assertTrue("走兜底前应先停止旧的助眠音乐服务", stoppedService)
+        val alert = context.getSystemService(NotificationManager::class.java).activeNotifications
+            .single { it.id == NapAudioService.ALARM_ALERT_ID }
+        assertEquals("nap_alarm_fallback", alert.notification.channelId)
+        NapAlarm.stop(context, "current")
+    }
+
+    @Test
+    fun expiredRecoverSessionCleansUpLeftoverSessionNotification() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        store.prepare("expired-with-notice", 20, false, "calm", nowElapsed - 5_000, System.currentTimeMillis() - 5_000)
+        assertTrue(store.activate("expired-with-notice"))
+        NapAudioService.notifySession(context, "expired-with-notice", "静音午睡中")
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        assertEquals(1, notifications.activeNotifications.size)
+
+        assertEquals("上次的午睡已到点，本次未能响铃", NapAlarm.recoverSession(context)?.message)
+        assertEquals(NapStatus.IDLE, store.current().status)
+        assertEquals(0, notifications.activeNotifications.size)
+    }
+
+    @Test
+    fun recoverAfterBootCleansUpRingingAndLeavesIdleUntouched() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        NapAlarm.recoverAfterBoot(context, NapAlarm.BootReason.REBOOT)
+        assertEquals(NapStatus.IDLE, NapStore(context).current().status)
+
+        val store = NapStore(context)
+        store.prepare("ring-boot", 20, false, "calm", 1_000, 1_000)
+        assertTrue(store.activate("ring-boot"))
+        assertTrue(store.claimAlarm("ring-boot"))
+        NapScreenWake.acquire(context)
+        NapAudioService.notifyFailure(context, "ring-boot", ringing = true)
+
+        NapAlarm.recoverAfterBoot(context, NapAlarm.BootReason.REBOOT)
+        assertEquals(NapStatus.IDLE, store.current().status)
+        assertFalse(NapScreenWake.isHeld())
+        assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications.isEmpty())
+    }
+
+    @Test
+    fun reopeningAppFallsBackToWallClockWhenBootCountChangesEvenIfElapsedStillInRange() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 10)
+        val store = NapStore(context)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        // endElapsed 仍在 1..30 分钟区间内，但开机次数已从 10 变成 11，且墙上时钟早已过期。
+        store.prepare(
+            id = "reboot-same-uptime",
+            minutes = 30,
+            sound = false,
+            soundId = "calm",
+            endElapsed = nowElapsed + 1_200_000,
+            endWall = System.currentTimeMillis() - 60_000,
+            bootCount = 10,
+        )
+        assertTrue(store.activate("reboot-same-uptime"))
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 11)
+
+        val problem = NapAlarm.recoverSession(context)
+        assertEquals("上次的午睡已到点，本次未能响铃", problem?.message)
+        assertEquals(NapStatus.IDLE, store.current().status)
+        assertEquals(0, alarms(context).scheduledAlarms.size)
+    }
+
+    @Test
+    fun missingBootCountStillTrustsElapsedDeadlineWhenWallClockIsMovedBack() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val store = NapStore(context)
+        val endElapsed = SystemClock.elapsedRealtime() + 120_000
+        // BOOT_COUNT 不可用时不得靠墙上时钟反推"是否重启"：时间被前拨也不该让
+        // 同次开机的倒计时跳变，这里必须仍用保存的单调到点时刻补排。
+        val staleEndWall = System.currentTimeMillis() - 600_000 + 120_000
+        store.prepare("no-boot-count", 20, false, "calm", endElapsed, staleEndWall)
+        assertTrue(store.activate("no-boot-count"))
+
+        assertNull(NapAlarm.recoverSession(context))
+        assertEquals(endElapsed, alarms(context).scheduledAlarms.single().triggerAtTime)
+        NapAlarm.stop(context, "no-boot-count")
     }
 }

@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      设备侧测试运行在 com.naptimer.test 进程，通知/闹钟/亮屏都由这个进程直接投递，
+      所以权限必须声明在测试 APK 上，否则 pm grant 会被系统拒绝，通知会被静默丢弃。
+      scripts/verify-device-scenarios.sh 用 adb install -g 与 appops set 完成授权。
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+</manifest>

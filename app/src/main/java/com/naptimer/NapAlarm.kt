@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -30,6 +31,7 @@ object NapAlarm {
 
     private const val NO_EXACT_ALARM_START = "请允许设置精确闹钟，返回后再次点击开始"
     private const val NO_EXACT_ALARM_RECOVER = "精确闹钟权限已关闭，请重新设置午睡"
+    private const val STATE_UNSAVED_TEXT = "午睡状态未能保存，请重新打开应用"
 
     private fun pendingIntent(context: Context, id: String): PendingIntent {
         val intent = Intent(context, NapAlarmReceiver::class.java)
@@ -77,19 +79,30 @@ object NapAlarm {
     ): Problem? {
         if (!canSchedule(context)) return Problem(NO_EXACT_ALARM_START, openExactAlarmSettings = true)
         val store = NapStore(context)
-        if (store.current().status != NapStatus.IDLE) return Problem("已有进行中的午睡")
+        val existing = try {
+            store.current()
+        } catch (_: IOException) {
+            return Problem("无法读取午睡状态，请重试")
+        }
+        if (existing.status != NapStatus.IDLE) return Problem("已有进行中的午睡")
         val duration = NapMath.clampMinutes(minutes) * 60_000L
         val id = UUID.randomUUID().toString()
         val endElapsed = SystemClock.elapsedRealtime() + duration
         return try {
             // 先落 PENDING 再排系统闹钟：闹钟独立于本进程存活，进程若在两行之间被杀，
             // recoverSession 还能凭 PENDING 补排；反过来只会留下一个没人认领的闹钟。
-            store.prepare(id, minutes, sound, soundId, endElapsed, System.currentTimeMillis() + duration)
+            store.prepare(
+                id = id,
+                minutes = minutes,
+                sound = sound,
+                soundId = soundId,
+                endElapsed = endElapsed,
+                endWall = System.currentTimeMillis() + duration,
+                bootCount = currentBootCount(context),
+            )
             schedule(context, id, endElapsed)
             if (!store.activate(id)) {
-                cancel(context, id)
-                store.finish(id)
-                Problem("午睡状态发生变化，请重试")
+                rollbackStart(context, store, id, Problem("午睡状态发生变化，请重试"))
             } else {
                 resumeSession(
                     context, id, sound,
@@ -97,20 +110,57 @@ object NapAlarm {
                 )
             }
         } catch (_: SecurityException) {
-            cancel(context, id)
-            store.finish(id)
-            Problem(NO_EXACT_ALARM_START, openExactAlarmSettings = true)
+            rollbackStart(context, store, id, Problem(NO_EXACT_ALARM_START, openExactAlarmSettings = true))
         } catch (_: RuntimeException) {
-            cancel(context, id)
-            store.finish(id)
-            Problem("设置闹钟失败，请重试")
+            rollbackStart(context, store, id, Problem("设置闹钟失败，请重试"))
         } catch (_: IOException) {
             // DataStore 写盘失败抛的是 IOException，不属于 RuntimeException；
             // 此时闹钟可能已经排上，必须同样复位，不能让界面停留在假进行中。
-            cancel(context, id)
-            store.finish(id)
-            Problem("设置闹钟失败，请重试")
+            rollbackStart(context, store, id, Problem("设置闹钟失败，请重试"))
         }
+    }
+
+    private fun currentBootCount(context: Context): Int =
+        try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        } catch (_: RuntimeException) {
+            -1
+        }
+
+    /**
+     * 结束会话并落盘。写盘瞬时失败常重试即愈，所以先重试一次。
+     * 返回 true=已结束落盘；false=无匹配会话（旧 id 或已空闲），属正常空操作；
+     * null=重试后仍写不进磁盘，调用方必须显式提示用户，不能把失败当成功继续清理。
+     */
+    private suspend fun finishSafely(store: NapStore, id: String): Boolean? =
+        try {
+            store.finish(id)
+        } catch (_: IOException) {
+            try {
+                store.finish(id)
+            } catch (_: IOException) {
+                null
+            }
+        }
+
+    /**
+     * 开始流程的回滚：必须先确认结束标记已落盘，再决定是否取消闹钟。
+     *
+     * [finishSafely] 返回 null 时磁盘仍是 PENDING；若照常取消闹钟并只回一句"设置失败"，
+     * 用户以为午睡不存在，重开应用却会按 PENDING 补排一个闹钟。此时保留闹钟与磁盘的
+     * 一致状态，改为发一条持久提示，让 recoverSession 在下一次打开应用时收尾。
+     */
+    private suspend fun rollbackStart(context: Context, store: NapStore, id: String, failure: Problem): Problem {
+        if (finishSafely(store, id) == null) {
+            try {
+                NapAudioService.notifyMissed(context, STATE_UNSAVED_TEXT, title = "午睡状态异常")
+            } catch (_: RuntimeException) {
+                // 提示投递失败不改变磁盘仍是 PENDING 的事实。
+            }
+            return Problem(STATE_UNSAVED_TEXT)
+        }
+        cancel(context, id)
+        return failure
     }
 
     suspend fun stop(context: Context, id: String) = withContext(NonCancellable) {
@@ -118,21 +168,62 @@ object NapAlarm {
     }
 
     private suspend fun stopLocked(context: Context, id: String) {
-        if (NapStore(context).finish(id)) cleanupSession(context, id)
+        when (finishSafely(NapStore(context), id)) {
+            true -> cleanupSession(context, id)
+            null -> {
+                // 停止标记写不进磁盘时会话仍是进行中：保留闹钟与磁盘状态一致
+                // （取消闹钟会让下次恢复按 ACTIVE 重新排钟，用户明确停掉的午睡又会响）。
+                // 但响铃通知与亮屏锁属于瞬时表现，必须收掉：否则锁屏上会一直挂着用户
+                // 已按过停止的闹铃，兜底路径的 fallbackActive 又会抑制 onDestroy 的释放。
+                cleanupTransient(context, id)
+                try {
+                    NapAudioService.notifyMissed(context, "停止未能保存，闹钟仍会按时响铃，请重试停止", title = "停止失败")
+                } catch (_: RuntimeException) {
+                    // 提示投递失败不改变会话仍在进行中的事实。
+                }
+            }
+            // false：旧 id 或已空闲，没有可停止的会话，正常空操作，绝不能误报停止失败。
+            false -> Unit
+        }
     }
 
-    /** 会话结束后的统一收尾：用户主动停止与恢复失败都走这里，避免漏停音乐或漏清通知。 */
-    private fun cleanupSession(context: Context, id: String) {
+    /** 只收瞬时表现（亮屏锁、通知、服务），不动已排的系统闹钟。 */
+    private fun cleanupTransient(context: Context, id: String) {
         NapScreenWake.release()
-        cancel(context, id)
         NapAudioService.cancelSessionNotification(context, id)
         NapAudioService.cancelAlarmNotifications(context)
         context.stopService(Intent(context, NapAudioService::class.java))
     }
 
+    /** 会话结束后的统一收尾：用户主动停止与恢复失败都走这里，避免漏停音乐或漏清通知。 */
+    private fun cleanupSession(context: Context, id: String) {
+        cancel(context, id)
+        cleanupTransient(context, id)
+    }
+
     suspend fun ring(context: Context, id: String) = withContext(NonCancellable) {
         sessionMutex.withLock {
-            if (NapStore(context).claimAlarm(id)) {
+            val store = NapStore(context)
+            var claimed = try {
+                store.claimAlarm(id)
+            } catch (_: IOException) {
+                NapAudioService.cancelSessionNotification(context, id)
+                context.stopService(Intent(context, NapAudioService::class.java))
+                NapAudioService.notifyFailure(context, id, ringing = true)
+                return@withLock
+            }
+            if (!claimed) {
+                // 状态文件损坏会把会话连同 id 抹掉，claimAlarm 因对不上而返回 false。
+                // 用损坏标记把它和"已取消的陈旧事件"区分开：重建会话后照常响铃，
+                // 让通知、亮屏与关闭动作都复用正常链路，避免到点静默不响。
+                claimed = try {
+                    store.claimAfterCorruption(id)
+                } catch (_: IOException) {
+                    NapAudioService.notifyFailure(context, id, ringing = true)
+                    return@withLock
+                }
+            }
+            if (claimed) {
                 // 必须趁广播的临时唤醒窗口还在就点亮屏幕：full-screen intent 有可能被
                 // 系统降级成 heads-up，那时没有任何 Activity 会来补这一步。
                 NapScreenWake.acquire(context)
@@ -142,7 +233,8 @@ object NapAlarm {
                 try {
                     NapAudioService.start(context, id, ringing = true)
                 } catch (_: RuntimeException) {
-                    // startForegroundService 本身失败时，至少留一条带关闭入口的告警通知。
+                    // startForegroundService 本身失败时，先停掉可能还在播放的助眠服务再发系统闹铃兜底。
+                    context.stopService(Intent(context, NapAudioService::class.java))
                     NapAudioService.notifyFailure(context, id)
                 }
             }
@@ -158,13 +250,24 @@ object NapAlarm {
     suspend fun recoverSession(context: Context): Problem? = withContext(NonCancellable) {
         sessionMutex.withLock {
             val store = NapStore(context)
-            val state = store.current()
-            if (state.status != NapStatus.PENDING && state.status != NapStatus.ACTIVE) return@withLock null
-            val target = pendingTarget(state, SystemClock.elapsedRealtime())
+            val state = try {
+                store.current()
+            } catch (_: IOException) {
+                return@withLock Problem("无法读取午睡状态，请重试")
+            }
+            if (state.status != NapStatus.PENDING && state.status != NapStatus.ACTIVE) {
+                // 损坏后的空偏好是 IDLE，但它不代表"确实没有午睡"，要给用户明确说明。
+                return@withLock if (state.corrupted) {
+                    Problem("上次的状态文件已损坏，请重新设置午睡")
+                } else {
+                    null
+                }
+            }
+            val target = pendingTarget(state, SystemClock.elapsedRealtime(), currentBootCount(context))
             if (target == null) {
-                // 到点后才恢复：按设计标记结束并提示，不补响。
-                store.finish(state.id)
-                cancel(context, state.id)
+                // 到点后才恢复：按设计标记结束、清理通知与服务并提示，不补响。
+                if (finishSafely(store, state.id) == null) return@withLock Problem("无法保存午睡状态，请重试")
+                cleanupSession(context, state.id)
                 return@withLock Problem("上次的午睡已到点，本次未能响铃")
             }
             restoreAlarm(
@@ -183,21 +286,30 @@ object NapAlarm {
     /**
      * 恢复 pending 会话时该用的到点时刻。
      *
-     * 同一次开机内 endElapsed 仍然有效；剩余时间不可能超过设定时长，一旦超过就说明它来自上一次开机
-     * （单调时钟已重置），此时改用墙上时钟估算剩余时长并换算成当前的单调时刻。
+     * 同一次开机内（BOOT_COUNT 一致且余量未超出设定时长）endElapsed 仍然有效；
+     * 若 BOOT_COUNT 已变化或剩余时间超出设定时长，说明它来自上一次开机（单调时钟已重置），
+     * 此时改用墙上时钟估算剩余时长并换算成当前的单调时刻。
+     *
+     * BOOT_COUNT 读不到（部分 ROM 返回 -1）时退化为只靠 elapsedRealtime 的启发式：重启后
+     * uptime 归零，旧 endElapsed 通常远大于 duration，仍会落到墙钟分支；只有"重启后已运行的
+     * 时长超过写入时的 uptime"这一窄窗口会误判为同次开机，偏差为旧 uptime 量级。这里刻意
+     * 不用墙上时钟反推是否重启：用户手动改系统时间会产生同样的偏差，按重启处理会让同次
+     * 开机的倒计时跟着墙上时钟跳变，违反设计文档"修改系统时间不跳变"的约定。
      */
-    private fun pendingTarget(state: NapState, nowElapsed: Long): Long? {
+    private fun pendingTarget(state: NapState, nowElapsed: Long, currentBootCount: Int): Long? {
         val duration = state.minutes * 60_000L
+        // -1 表示不可用，不能当成一次开机变化；交给下面的 elapsed 启发式兜底。
+        val rebooted = state.bootCount >= 0 && currentBootCount >= 0 && state.bootCount != currentBootCount
         val remainingByElapsed = state.endElapsed - nowElapsed
-        return when {
-            remainingByElapsed in 1L..duration -> state.endElapsed
-            remainingByElapsed > duration -> {
-                val remaining = NapMath.remainingMillis(state.endWall, System.currentTimeMillis())
-                    .coerceAtMost(duration)
-                if (remaining > 0) nowElapsed + remaining else null
-            }
-            else -> null
+        if (!rebooted && remainingByElapsed in 1L..duration) {
+            return state.endElapsed
         }
+        if (rebooted || remainingByElapsed > duration) {
+            val remaining = NapMath.remainingMillis(state.endWall, System.currentTimeMillis())
+                .coerceAtMost(duration)
+            return if (remaining > 0) nowElapsed + remaining else null
+        }
+        return null
     }
 
     /**
@@ -225,7 +337,7 @@ object NapAlarm {
             // endWall 必须和 endElapsed 一起写回：二次恢复还会读它，留着旧值会再次污染时基。
             val endWall = System.currentTimeMillis() +
                 NapMath.remainingMillis(targetElapsed, SystemClock.elapsedRealtime())
-            if (!store.recover(state.id, targetElapsed, endWall)) {
+            if (!store.recover(state.id, targetElapsed, endWall, currentBootCount(context))) {
                 finishAndNotify(context, store, state.id, failedText)
                 Problem("午睡状态发生变化，请重试")
             } else {
@@ -270,7 +382,15 @@ object NapAlarm {
         }
 
     private suspend fun finishAndNotify(context: Context, store: NapStore, id: String, text: String) {
-        if (store.finish(id)) {
+        if (finishSafely(store, id) == null) {
+            // 结束标记写不进磁盘：不做清理（磁盘状态仍是进行中，清理只会制造不一致），
+            // 留下提示让用户重开应用，届时 recoverSession 会重试结束或恢复。
+            try {
+                NapAudioService.notifyMissed(context, STATE_UNSAVED_TEXT, title = "午睡状态异常")
+            } catch (_: RuntimeException) {
+            }
+        } else {
+            // true 已结束、false 会话已不在：都收尾并提示本次恢复失败。
             cleanupSession(context, id)
             try {
                 NapAudioService.notifyMissed(context, text)
@@ -286,11 +406,11 @@ object NapAlarm {
      * 重启会重置 elapsedRealtime，只能按墙上时钟估算剩余；升级安装不会重置单调时钟，
      * endElapsed 此刻仍然精确有效，用 endWall 覆写反而会让用户提前或延后被叫醒。
      */
-    private fun bootTarget(state: NapState, reason: BootReason): Long? {
+    private fun bootTarget(context: Context, state: NapState, reason: BootReason): Long? {
         val nowElapsed = SystemClock.elapsedRealtime()
         if (reason == BootReason.PACKAGE_UPDATED) {
-            // endElapsed 明显超出时长说明它来自上一次开机，此时才退回墙上时钟。
-            return pendingTarget(state, nowElapsed)
+            // endElapsed 明显超出时长或 bootCount 变化说明它来自上一次开机，此时退回墙上时钟。
+            return pendingTarget(state, nowElapsed, currentBootCount(context))
         }
         val remaining = NapMath.remainingMillis(state.endWall, System.currentTimeMillis())
             .coerceAtMost(state.minutes * 60_000L)
@@ -300,10 +420,25 @@ object NapAlarm {
     suspend fun recoverAfterBoot(context: Context, reason: BootReason): Unit = withContext(NonCancellable) {
         sessionMutex.withLock {
             val store = NapStore(context)
-            val state = store.current()
+            val state = try {
+                store.current()
+            } catch (_: IOException) {
+                // 开机广播没有界面也不消费返回值：读失败若不留下可见提示，重启清空
+                // 全部闹钟后这次午睡就静默消失了，直接违反"闹钟不能静默失败"。
+                try {
+                    NapAudioService.notifyMissed(
+                        context,
+                        "无法读取午睡状态，请重新打开应用以恢复闹钟",
+                        title = "午睡状态异常",
+                    )
+                } catch (_: RuntimeException) {
+                    // 通知投递失败不改变会话仍在磁盘上的事实。
+                }
+                return@withLock
+            }
             when (state.status) {
                 NapStatus.ACTIVE, NapStatus.PENDING -> {
-                    val target = bootTarget(state, reason)
+                    val target = bootTarget(context, state, reason)
                     if (target == null) {
                         finishAndNotify(context, store, state.id, "设备重启期间已到点，本次未能响铃")
                     } else {
@@ -322,7 +457,18 @@ object NapAlarm {
                 // 响铃中的会话没有可恢复的上下文，按正常停止流程完整清理，
                 // 否则通知、前台服务与唤醒锁会因为会话 id 已被清空而关不掉。
                 NapStatus.RINGING -> stopLocked(context, state.id)
-                NapStatus.IDLE -> Unit
+                NapStatus.IDLE -> if (state.corrupted) {
+                    // 重启已清掉所有系统闹钟，会话又因文件损坏读不回来：不能静默丢掉。
+                    try {
+                        NapAudioService.notifyMissed(
+                            context,
+                            "状态文件损坏，上次的午睡未能恢复，请重新设置",
+                            title = "午睡状态异常",
+                        )
+                    } catch (_: RuntimeException) {
+                        // 通知投递失败不改变会话已丢失的事实。
+                    }
+                }
             }
             Unit
         }

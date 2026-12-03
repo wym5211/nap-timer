@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -28,15 +29,15 @@ import org.robolectric.shadows.ShadowAlarmManager
  * 这些分支在 sdk=28 下根本不会执行，正是「测试全绿但锁屏不响」的盲区。
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34, 35])
+@Config(sdk = [34, 35], shadows = [TestNotificationManagerShadow::class])
 class TargetSdkBehaviorTest {
     private fun context(): Context = RuntimeEnvironment.getApplication()
 
     @Before
-    fun grantExactAlarms() = ShadowAlarmManager.setCanScheduleExactAlarms(true)
+    fun setUp() = resetNapTestState(context())
 
     @After
-    fun restoreExactAlarms() = ShadowAlarmManager.setCanScheduleExactAlarms(true)
+    fun tearDown() = resetNapTestState(context())
 
     @Test
     fun exactAlarmPermissionRevokedPreventsStartAndKeepsIdle() = runBlocking {
@@ -88,31 +89,51 @@ class TargetSdkBehaviorTest {
         NapScreenWake.release()
     }
 
-    @Test
-    fun ringingNoticeHonorsTheFullScreenPermissionDecision() = runBlocking {
+    private suspend fun startRingingAndAwaitAlert(id: String): Notification {
         val context = context()
         val store = NapStore(context)
-        store.prepare("sdk-notice", 20, true, "calm", 1_000, 1_000)
-        assertTrue(store.activate("sdk-notice"))
-        assertTrue(store.claimAlarm("sdk-notice"))
+        store.prepare(id, 20, true, "calm", 1_000, 1_000)
+        assertTrue(store.activate(id))
+        assertTrue(store.claimAlarm(id))
         val controller = Robolectric.buildService(NapAudioService::class.java).create()
-        controller.get().onStartCommand(
-            Intent(context, NapAudioService::class.java)
-                .putExtra("id", "sdk-notice")
-                .putExtra("ringing", true),
-            0,
-            1,
-        )
-        val manager = context.getSystemService(NotificationManager::class.java)
-        val notice = manager.activeNotifications.first { it.id == NapAudioService.ALARM_ALERT_ID }.notification
+        try {
+            controller.get().onStartCommand(
+                Intent(context, NapAudioService::class.java)
+                    .putExtra("id", id)
+                    .putExtra("ringing", true),
+                0,
+                1,
+            )
+            val manager = context.getSystemService(NotificationManager::class.java)
+            return awaitAlarmAlert(manager)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun ringingNoticeIncludesFullScreenIntentWhenPermissionGranted() = runBlocking {
+        TestNotificationManagerShadow.canUseFullScreenIntentResult = true
+        val notice = startRingingAndAwaitAlert("sdk-notice-granted")
         assertEquals(Notification.VISIBILITY_PUBLIC, notice.visibility)
         assertTrue("锁屏上必须始终有关闭入口", requireNotNull(notice.actions).isNotEmpty())
-        if (NapAudioService.canUseFullScreenIntent(context)) {
-            assertNotNull(notice.fullScreenIntent)
-        } else {
-            assertNull("API 34+ 全屏权限被拒时必须降级成 heads-up", notice.fullScreenIntent)
-        }
-        controller.destroy()
-        Unit
+        val fullScreen = requireNotNull(notice.fullScreenIntent)
+        assertEquals(
+            NapRingingActivity::class.java.name,
+            shadowOf(fullScreen).savedIntent.component?.className,
+        )
+        assertNotEquals(
+            shadowOf(notice.contentIntent).savedIntent.data,
+            shadowOf(fullScreen).savedIntent.data,
+        )
+    }
+
+    @Test
+    fun ringingNoticeDegradesToHeadsUpWithoutFullScreenIntentWhenPermissionDenied() = runBlocking {
+        TestNotificationManagerShadow.canUseFullScreenIntentResult = false
+        val notice = startRingingAndAwaitAlert("sdk-notice-denied")
+        assertEquals(Notification.VISIBILITY_PUBLIC, notice.visibility)
+        assertTrue("锁屏上必须始终有关闭入口", requireNotNull(notice.actions).isNotEmpty())
+        assertNull("API 34+ 全屏权限被拒时必须降级成 heads-up", notice.fullScreenIntent)
     }
 }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 open class NapAudioService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -33,6 +34,8 @@ open class NapAudioService : Service() {
     private var generation = 0
     private var isRinging = false
     private var sessionId = ""
+    private var activeSleepSessionId = ""
+    private var activeSleepSoundRes = 0
     // 走兜底通知时锁归兜底路径所有，onDestroy 不能把它顺手放掉。
     private var fallbackActive = false
 
@@ -50,14 +53,23 @@ open class NapAudioService : Service() {
         player = ExoPlayer.Builder(this).build()
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                fallbackActive = true
-                notifyFailure(this@NapAudioService, sessionId, isRinging)
-                stopSelf()
+                handlePlaybackError()
             }
         })
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    internal fun handlePlaybackError() {
+        fallbackActive = true
+        activeSleepSessionId = ""
+        activeSleepSoundRes = 0
+        notifyFailure(this, sessionId, isRinging)
+        stopSelf()
+    }
+
+    // START_REDELIVER_INTENT 让进程被杀后系统用原 intent 重建服务（响铃不至于无声死掉）。
+    // 会话状态以 DataStore 为准，重投的 intent 仍会走下面的严格读校验；收尾一律用无参
+    // stopSelf()，不受"旧 startId 已被新请求取代"影响，generation 保证只有最新请求会收尾。
+    override fun onStartCommand(intent: Intent?, flags: Int, _startId: Int): Int {
         val id = intent?.getStringExtra(EXTRA_SESSION_ID) ?: run {
             stopSelf()
             return START_NOT_STICKY
@@ -81,26 +93,57 @@ open class NapAudioService : Service() {
             // notifyFailure 会重新点亮屏幕，随后 stopSelf 触发的 onDestroy 绝不能再释放这把锁。
             fallbackActive = true
             notifyFailure(this, id, ringing)
-            stopSelf(startId)
+            stopSelf()
             return START_NOT_STICKY
         }
         fallbackActive = false
-        if (ringing) {
-            manager.cancel(NOTIFICATION_ID)
-            // full-screen intent 必须由 NotificationManager.notify() 单独投递：挂在
-            // startForeground() 上的通知走前台服务通道，系统不会为它拉起全屏 Activity，
-            // 锁屏就只剩一条不亮屏的 heads-up。先 cancel 再 notify 保证是首次投递。
-            manager.notify(ALARM_ALERT_ID, alarmNotification(this, id))
-        }
         scope.launch {
-            val state = NapStore(applicationContext).current()
+            val state = try {
+                NapStore(applicationContext).current()
+            } catch (_: IOException) {
+                if (request == generation) {
+                    if (ringing) {
+                        // 读失败时会话大概率仍在 RINGING：静默自停会让锁屏上的闹钟
+                        // 无声无通知地死掉。走与 ring() claimAlarm 失败相同的系统闹铃兜底，
+                        // 锁归兜底所有，onDestroy 不得释放。
+                        fallbackActive = true
+                        notifyFailure(this@NapAudioService, id, ringing = true)
+                    }
+                    stopSelf()
+                }
+                return@launch
+            }
             val expected = if (ringing) NapStatus.RINGING else NapStatus.ACTIVE
             if (request != generation) return@launch
             if (state.id != id || state.status != expected || (!ringing && !state.sound)) {
-                stopSelf(startId)
+                if (ringing) {
+                    cancelAlarmNotifications(this@NapAudioService)
+                    isRinging = false
+                }
+                stopSelf()
                 return@launch
             }
             val soundResource = if (ringing) R.raw.alarm else SleepSound.fromId(state.soundId).resId
+            if (ringing) {
+                activeSleepSessionId = ""
+                activeSleepSoundRes = 0
+                manager.cancel(NOTIFICATION_ID)
+                // full-screen intent 必须由 NotificationManager.notify() 单独投递：挂在
+                // startForeground() 上的通知走前台服务通道，系统不会为它拉起全屏 Activity，
+                // 锁屏就只剩一条不亮屏的 heads-up。仅在状态校验通过后投递，避免竞态遗留。
+                manager.notify(ALARM_ALERT_ID, alarmNotification(this@NapAudioService, id))
+            } else if (
+                activeSleepSessionId == id &&
+                activeSleepSoundRes == soundResource &&
+                player.playbackState != Player.STATE_IDLE &&
+                player.playbackState != Player.STATE_ENDED &&
+                player.playWhenReady
+            ) {
+                return@launch
+            } else {
+                activeSleepSessionId = id
+                activeSleepSoundRes = soundResource
+            }
             val attributes = AudioAttributes.Builder()
                 .setUsage(if (ringing) C.USAGE_ALARM else C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -308,18 +351,21 @@ open class NapAudioService : Service() {
             context.getSystemService(NotificationManager::class.java).notify(ALARM_ALERT_ID, builder.build())
         }
 
-        /** 会话在没有响铃的情况下结束（例如重启期间已到点）时，留一条安静的提示。 */
-        fun notifyMissed(context: Context, text: String) {
+        /** 会话在没有响铃的情况下结束（例如重启期间已到点）或操作未能保存时，留一条安静的提示。 */
+        fun notifyMissed(context: Context, text: String, title: String = "午睡已结束") {
             createChannels(context)
             val open = PendingIntent.getActivity(
                 context,
                 4,
-                Intent(context, MainActivity::class.java),
+                // 带上应用自己的回跳来源：MainActivity.onNewIntent 有白名单，
+                // 这类"请重新打开应用"的提示必须能触发一次会话恢复校验。
+                Intent(context, MainActivity::class.java)
+                    .setData(Uri.parse("naptimer://open/missed")),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val notice = NotificationCompat.Builder(context, INFO_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle("午睡已结束")
+                .setContentTitle(title)
                 .setContentText(text)
                 .setContentIntent(open)
                 .setAutoCancel(true)

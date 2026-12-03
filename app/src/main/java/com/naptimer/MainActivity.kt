@@ -10,10 +10,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -40,8 +38,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,7 +59,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -77,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -90,24 +86,31 @@ import java.util.Date
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-internal val Background = Color(0xFFF7F5EB)
-internal val Ink = Color(0xFF25382D)
-internal val Green = Color(0xFF43634A)
 private val Rope = Color(0xFF927D5D)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        // targetSdk 35 起系统强制边到边；更早的版本也统一开启，让背景延伸到状态栏和手势条。
-        val barColor = Background.toArgb()
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(barColor, barColor),
-            navigationBarStyle = SystemBarStyle.light(barColor, barColor),
-        )
+        enableNapEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
                 NapScreen(this)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // 只放行本应用通知的回跳（naptimer://open/<id>）。MainActivity 因 LAUNCHER 必须
+        // exported，第三方显式 Intent 不该借这个入口驱动会话状态机；普通冷启动的恢复
+        // 已由 NapScreen 的 LaunchedEffect(Unit) 覆盖，这里跳过不会漏掉闹钟。
+        if (intent.data?.scheme != "naptimer" || intent.data?.host != "open") return
+        // singleTop 下点通知走 onNewIntent 而不是重建 Activity，LaunchedEffect(Unit) 不会重跑；
+        // 进程存活期间丢失的闹钟要靠这里重新校验，否则界面会倒数一个不会响的闹钟。
+        lifecycleScope.launch {
+            val problem = NapAlarm.recoverSession(applicationContext) ?: return@launch
+            Toast.makeText(this@MainActivity, problem.message, Toast.LENGTH_LONG).show()
+            if (problem.openExactAlarmSettings) openExactAlarmSettings()
         }
     }
 }
@@ -117,7 +120,7 @@ private fun NapScreen(activity: MainActivity) {
     val store = remember { NapStore(activity.applicationContext) }
     val stored by store.state.collectAsState(initial = null)
     val scope = rememberCoroutineScope()
-    var minutes by rememberSaveable { mutableIntStateOf(20) }
+    var minutes by rememberSaveable { mutableIntStateOf(NapMath.DEFAULT_MINUTES) }
     var sound by rememberSaveable { mutableStateOf(true) }
     var soundId by rememberSaveable { mutableStateOf(SleepSound.CALM.id) }
     var initialized by rememberSaveable { mutableStateOf(false) }
@@ -133,12 +136,11 @@ private fun NapScreen(activity: MainActivity) {
             Toast.LENGTH_LONG,
         ).show()
     }
-    val state = stored
+    val load = stored
+    val state = (load as? NapStateLoad.Loaded)?.state
     LaunchedEffect(Unit) {
-        val interrupted = store.current()
-        if (interrupted.status != NapStatus.PENDING && interrupted.status != NapStatus.ACTIVE) {
-            return@LaunchedEffect
-        }
+        // 不做宽松预检：recoverSession 自己读严格状态，真 IDLE 返回 null，读故障返回 Problem。
+        // 先用会降级成 IDLE 的读来跳过恢复，会让界面显示空闲而磁盘里仍有会话。
         val problem = NapAlarm.recoverSession(activity.applicationContext) ?: return@LaunchedEffect
         Toast.makeText(activity, problem.message, Toast.LENGTH_LONG).show()
         if (problem.openExactAlarmSettings) activity.openExactAlarmSettings()
@@ -216,16 +218,19 @@ private fun NapScreen(activity: MainActivity) {
             .padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (state == null) {
+        if (load is NapStateLoad.Unavailable) {
+            // 读失败时既不能显示空闲页（会诱导用户再开一个午睡），也不能显示倒计时：
+            // 磁盘上的会话此刻不可知，只给出明确的恢复指引。
+            Spacer(Modifier.height(100.dp))
+            Text("午睡状态读取失败", fontSize = 22.sp, color = Ink, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(12.dp))
+            Text("暂时无法确认是否有进行中的午睡，请重新打开应用", color = Green)
+        } else if (state == null) {
             Spacer(Modifier.height(100.dp))
             Text("正在准备午睡...", color = Ink)
         } else if (state.status == NapStatus.RINGING) {
             Spacer(Modifier.height(100.dp))
-            Text("午睡结束", fontSize = 32.sp, color = Ink, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(14.dp))
-            Text("休息好了，慢慢醒来", color = Green)
-            Spacer(Modifier.height(50.dp))
-            PrimaryButton("关闭闹钟", !busy) { stopNap(state.id) }
+            RingingContent(!busy && state.id.isNotEmpty()) { stopNap(state.id) }
         } else if (state.status == NapStatus.ACTIVE || state.status == NapStatus.PENDING) {
             Spacer(Modifier.height(45.dp))
             Text("安心休息", fontSize = 27.sp, color = Ink, fontWeight = FontWeight.Medium)
@@ -476,19 +481,6 @@ private fun IdleWakeTime(minutes: Int) {
 }
 
 @Composable
-internal fun PrimaryButton(text: String, enabled: Boolean, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.fillMaxWidth().height(52.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = Green),
-    ) {
-        Text(text, fontSize = 15.sp)
-    }
-}
-
-@Composable
 private fun RopeSelector(minutes: Int, onChange: (Int) -> Unit) {
     val travel = 150.dp
     val travelPx = with(LocalDensity.current) { travel.toPx() }
@@ -499,7 +491,11 @@ private fun RopeSelector(minutes: Int, onChange: (Int) -> Unit) {
             .size(width = 120.dp, height = 206.dp)
             .semantics {
                 contentDescription = "午睡时长"
-                progressBarRangeInfo = ProgressBarRangeInfo(minutes.toFloat(), 1f..45f, 43)
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    minutes.toFloat(),
+                    NapMath.MIN_MINUTES.toFloat()..NapMath.MAX_MINUTES.toFloat(),
+                    NapMath.SPAN_MINUTES - 1,
+                )
                 setProgress {
                     onChange(NapMath.clampMinutes(it.roundToInt()))
                     true
@@ -512,14 +508,15 @@ private fun RopeSelector(minutes: Int, onChange: (Int) -> Unit) {
         }
         Box(
             modifier = Modifier
-                .offset(y = travel * ((minutes - 1) / 44f))
+                .offset(y = travel * ((minutes - NapMath.MIN_MINUTES) / NapMath.SPAN_MINUTES.toFloat()))
                 .size(48.dp)
                 .pointerInput(travelPx) {
                     detectDragGestures(
                         onDragStart = { draggedValue = currentMinutes.toFloat() },
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            draggedValue = (draggedValue + dragAmount.y / travelPx * 44f).coerceIn(1f, 45f)
+                            draggedValue = (draggedValue + dragAmount.y / travelPx * NapMath.SPAN_MINUTES.toFloat())
+                                .coerceIn(NapMath.MIN_MINUTES.toFloat(), NapMath.MAX_MINUTES.toFloat())
                             onChange(draggedValue.roundToInt())
                         },
                     )
@@ -533,10 +530,14 @@ private fun RopeSelector(minutes: Int, onChange: (Int) -> Unit) {
 
 private fun MainActivity.openExactAlarmSettings() {
     if (Build.VERSION.SDK_INT >= 31) {
-        startActivity(
-            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
-                .setData(Uri.parse("package:$packageName")),
-        )
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                    .setData(Uri.parse("package:$packageName")),
+            )
+        } catch (_: RuntimeException) {
+            Toast.makeText(this, "无法打开设置，请在系统设置中开启精确闹钟权限", Toast.LENGTH_LONG).show()
+        }
     }
 }
 
