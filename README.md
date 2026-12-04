@@ -24,8 +24,10 @@ Android 午睡计时应用。上下拖动绳结设定 1～45 分钟，开始后�
 | --- | --- |
 | `NAP_KEYSTORE` | 密钥库文件路径 |
 | `NAP_KEYSTORE_PASSWORD` | 密钥库密码 |
-| `NAP_KEY_ALIAS` | 密钥别名，缺省为 `nap-timer` |
+| `NAP_KEY_ALIAS` | 密钥别名，须与密钥库中的条目一致（本仓库为 `naptimer-release`） |
 | `NAP_KEY_PASSWORD` | 密钥密码，缺省同密钥库密码 |
+
+密钥库 `signing/nap-timer-release.p12` 与密码文件 `signing/password.xml` 均不进版本库。别名写错会让 `packageRelease` 报 `No key with alias ... found`，可用 `keytool -list -keystore signing/nap-timer-release.p12 -storetype PKCS12` 查看实际条目。构建时建议加 `--no-daemon`，避免复用守护进程里缓存的旧环境变量。
 
 ## 使用说明
 
