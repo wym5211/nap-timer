@@ -88,7 +88,9 @@ private fun RingingScreen(
     val snapshot = (load as? NapStateLoad.Loaded)?.state
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    // 以磁盘上正在响铃的会话为准：singleTop 复用实例时，Intent 带来的可能是上一次会话的 id。
+    // 以磁盘上正在响铃的会话为准。清单未设 launchMode（standard）：FSI 与 CLEAR_TOP
+    // 每次都拉起新实例，intentId 通常就是当前会话；磁盘优先只是防御 Intent 缺 extra
+    // 或时序上携带过期 id，别误解为有实例复用需要处理 onNewIntent。
     val id = if (snapshot != null && snapshot.status == NapStatus.RINGING) snapshot.id else intentId
 
     // 返回键只会关掉这一页，闹铃照响，锁屏上就只剩通知；没有贪睡，离开这一页没有意义。
