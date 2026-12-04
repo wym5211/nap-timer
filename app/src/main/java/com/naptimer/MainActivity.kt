@@ -1,6 +1,7 @@
 package com.naptimer
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -60,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -72,6 +75,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -81,7 +86,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.text.DateFormat
 import java.util.Date
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -200,7 +204,10 @@ private fun NapScreen(activity: MainActivity) {
         busy = true
         scope.launch {
             try {
-                NapAlarm.stop(activity.applicationContext, id)
+                // 写盘失败不抛异常而是返回提示：会话仍在进行中，必须让用户看到并可以再点一次。
+                NapAlarm.stop(activity.applicationContext, id)?.let { problem ->
+                    Toast.makeText(activity, problem.message, Toast.LENGTH_LONG).show()
+                }
             } catch (_: Exception) {
                 Toast.makeText(activity, "停止失败，请重试", Toast.LENGTH_LONG).show()
             } finally {
@@ -359,6 +366,15 @@ private fun SoundSettingsDialog(
         previewToken++
     }
 
+    // 切到后台时试听没有继续的意义：不暂停的话，它会在后台一直放到 5 秒倒计时结束。
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && previewing) stopPreview()
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+
     // 试听最多 5 秒；换曲目、手动停止或关闭弹窗时，key 变化会取消上一次 delay。
     LaunchedEffect(previewToken, previewing) {
         if (!previewing) return@LaunchedEffect
@@ -371,27 +387,26 @@ private fun SoundSettingsDialog(
         onDismissRequest = onDismiss,
         title = { Text("助眠声音") },
         text = {
+            // 单层滚动。同向嵌套时内层到边前外层不动，页脚要先把曲目列表滚到底才露出来。
             Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                Column(Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
-                    SleepSound.entries.forEach { option ->
-                        SoundOptionRow(
-                            label = option.label,
-                            selected = sound && soundId == option.id,
-                            onClick = {
-                                onSoundChange(true, option.id)
-                                startPreview(option)
-                            },
-                        )
-                    }
+                SleepSound.entries.forEach { option ->
                     SoundOptionRow(
-                        label = "静音",
-                        selected = !sound,
+                        label = option.label,
+                        selected = sound && soundId == option.id,
                         onClick = {
-                            onSoundChange(false, soundId)
-                            stopPreview()
+                            onSoundChange(true, option.id)
+                            startPreview(option)
                         },
                     )
                 }
+                SoundOptionRow(
+                    label = "静音",
+                    selected = !sound,
+                    onClick = {
+                        onSoundChange(false, soundId)
+                        stopPreview()
+                    },
+                )
                 if (sound) {
                     Text("点击任意一行即可选中并试听 5 秒", color = Green, fontSize = 12.sp)
                     Text("使用手机音量键调节音量", color = Green, fontSize = 12.sp)
@@ -446,6 +461,7 @@ private const val PREVIEW_DURATION_MS = 5_000L
  */
 @Composable
 private fun CountdownAndWakeTime(endElapsed: Long) {
+    val context = LocalContext.current
     var nowElapsed by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var nowWall by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -463,21 +479,25 @@ private fun CountdownAndWakeTime(endElapsed: Long) {
             fontSize = 64.sp,
             color = Ink,
         )
-        Text("预计 ${timeText(nowWall + remaining)} 唤醒", color = Green)
+        Text("预计 ${timeText(context, nowWall + remaining)} 唤醒", color = Green)
     }
 }
 
-/** 首页只显示到分钟，没必要每秒刷新；改时长时参数变化会立即重组。 */
+/**
+ * 首页只显示到分钟，没必要每秒刷新；改时长时参数变化会立即重组。
+ * 刷新对齐到整分：固定 60 秒会让采样时刻停在任意一秒，跨过整分后显示的唤醒分钟就是旧的。
+ */
 @Composable
 private fun IdleWakeTime(minutes: Int) {
+    val context = LocalContext.current
     var nowWall by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (isActive) {
             nowWall = System.currentTimeMillis()
-            delay(60_000)
+            delay(60_000L - nowWall % 60_000L)
         }
     }
-    Text("预计 ${timeText(nowWall + minutes * 60_000L)} 唤醒", color = Green, fontSize = 13.sp)
+    Text("预计 ${timeText(context, nowWall + minutes * 60_000L)} 唤醒", color = Green, fontSize = 13.sp)
 }
 
 @Composable
@@ -541,7 +561,9 @@ private fun MainActivity.openExactAlarmSettings() {
     }
 }
 
-// Compose 只在主线程调用，复用实例避免每次 tick 都新建 DateFormat。
-private val wakeTimeFormat = DateFormat.getTimeInstance(DateFormat.SHORT)
-
-private fun timeText(millis: Long): String = wakeTimeFormat.format(Date(millis))
+/**
+ * 每次按系统当前设置取格式：java.text.DateFormat 只按 Locale 定模式、不跟随系统的 12/24 小时制，
+ * 还会在构造时固化时区，进程常驻期间用户改了时区或语言它也不会变。
+ */
+private fun timeText(context: Context, millis: Long): String =
+    DateFormat.getTimeFormat(context).format(Date(millis))

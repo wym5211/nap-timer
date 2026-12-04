@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -17,6 +18,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -270,6 +272,11 @@ class NapAudioServiceTest {
 
         // 兜底通知不能只是纯文字：锁屏上必须仍有关闭入口和全屏尝试。
         assertEquals(Notification.VISIBILITY_PUBLIC, notification.visibility)
+        // 它是服务起不来时唯一的关闭入口，必须常驻、不能被顺手滑掉。
+        assertTrue(
+            "兜底响铃通知必须常驻",
+            notification.flags and Notification.FLAG_ONGOING_EVENT != 0,
+        )
         val actions = requireNotNull(notification.actions)
         assertTrue(actions.isNotEmpty())
         assertFalse("通知动作必须有真实图标", actions[0].icon == 0)
@@ -412,6 +419,9 @@ class NapAudioServiceTest {
         val manager = context.getSystemService(NotificationManager::class.java)
         val notice = manager.activeNotifications.first { it.id == NapAudioService.ALARM_ALERT_ID }.notification
         assertEquals("助眠音乐无法播放", notice.extras.getString("android.title"))
+        // 助眠播放失败不影响已排好的闹钟，只是一条普通提醒：不占闹钟渠道，也不常驻。
+        assertEquals("nap_info", notice.channelId)
+        assertEquals(0, notice.flags and Notification.FLAG_ONGOING_EVENT)
         fgsFailController.destroy()
 
         val controller = Robolectric.buildService(NapAudioService::class.java).create()
@@ -630,6 +640,149 @@ class NapAudioServiceTest {
             controller.destroy()
         }
         NapScreenWake.release()
+    }
+
+    // 服务只在该停的时候停：下面两条针对"请求还没通过读盘校验就改写服务状态"的回归。
+    // 每个请求是否有效要等读盘，而 isRinging / sessionId 决定 onDestroy 放不放亮屏锁。
+
+    @Test
+    fun sleepStartOvertakenByTheAlarmRingsInsteadOfStoppingTheService() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare("overtaken", 20, true, "calm", 1_000, 1_000)
+        assertTrue(store.activate("overtaken"))
+        val controller = Robolectric.buildService(NapAudioService::class.java).create()
+        val service = controller.get()
+        try {
+            val player = startSleepAudio(context, service, "overtaken")
+            assertEquals(C.USAGE_MEDIA, player.audioAttributes.usage)
+
+            // recoverSession 刚发出助眠启动、闹钟就到点：这个请求读盘时同一会话已是 RINGING。
+            // 当成无效请求 stopSelf() 会把紧随其后的响铃请求掐死在正在销毁的实例上。
+            assertTrue(store.claimAlarm("overtaken"))
+            service.onStartCommand(
+                Intent(context, NapAudioService::class.java)
+                    .putExtra("id", "overtaken")
+                    .putExtra("ringing", false),
+                0,
+                2,
+            )
+            val alert = awaitAlarmAlert(context.getSystemService(NotificationManager::class.java))
+            assertEquals("nap_alarm", alert.channelId)
+            assertNotNull(alert.fullScreenIntent)
+            withTimeout(5_000) {
+                while (player.audioAttributes.usage != C.USAGE_ALARM) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(10)
+                }
+            }
+            assertFalse("被闹铃追上的助眠请求不得停掉服务", shadowOf(service).isStoppedBySelf)
+            assertEquals(
+                "午睡闹钟正在响铃",
+                shadowOf(service).lastForegroundNotification.extras.getString("android.title"),
+            )
+        } finally {
+            controller.destroy()
+        }
+        NapScreenWake.release()
+        Unit
+    }
+
+    @Test
+    fun staleSleepRequestCannotTearDownAServiceThatIsAlreadyRinging() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare("stale-sleep", 20, true, "calm", 1_000, 1_000)
+        assertTrue(store.activate("stale-sleep"))
+        assertTrue(store.claimAlarm("stale-sleep"))
+        NapScreenWake.acquire(context)
+        val controller = Robolectric.buildService(NapAudioService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(context, NapAudioService::class.java)
+                    .putExtra("id", "stale-sleep")
+                    .putExtra("ringing", true),
+                0,
+                1,
+            )
+            val player = extractPlayer(service)
+            withTimeout(5_000) {
+                while (!player.playWhenReady) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(10)
+                }
+            }
+            val alertId = NapAudioService.ALARM_ALERT_ID
+            val postsBefore = TestNotificationManagerShadow.postedNotificationIds.count { it == alertId }
+
+            // 服务正在响铃时才送达的过期助眠请求：校验会把它转成响铃并重发响铃通知。
+            service.onStartCommand(
+                Intent(context, NapAudioService::class.java)
+                    .putExtra("id", "stale-sleep")
+                    .putExtra("ringing", false),
+                0,
+                2,
+            )
+            withTimeout(5_000) {
+                while (TestNotificationManagerShadow.postedNotificationIds.count { it == alertId } == postsBefore) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(10)
+                }
+            }
+            assertFalse("过期请求不得停掉正在响铃的服务", shadowOf(service).isStoppedBySelf)
+            assertEquals(C.USAGE_ALARM, player.audioAttributes.usage)
+            assertEquals(
+                "午睡闹钟正在响铃",
+                shadowOf(service).lastForegroundNotification.extras.getString("android.title"),
+            )
+            assertTrue(
+                context.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == alertId },
+            )
+        } finally {
+            controller.destroy()
+        }
+        // isRinging 没被过期请求改成 false，销毁时才会放开亮屏锁。
+        assertFalse("过期请求不得让 onDestroy 漏放唤醒锁", NapScreenWake.isHeld())
+        Unit
+    }
+
+    @Test
+    fun ringingHoldsAlarmAudioFocusUntilTheServiceIsDestroyed() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare("focus", 20, true, "calm", 1_000, 1_000)
+        assertTrue(store.activate("focus"))
+        assertTrue(store.claimAlarm("focus"))
+        val audio = shadowOf(context.getSystemService(AudioManager::class.java))
+        val controller = Robolectric.buildService(NapAudioService::class.java).create()
+        val service = controller.get()
+        var heldRequest: android.media.AudioFocusRequest? = null
+        try {
+            service.onStartCommand(
+                Intent(context, NapAudioService::class.java)
+                    .putExtra("id", "focus")
+                    .putExtra("ringing", true),
+                0,
+                1,
+            )
+            val player = extractPlayer(service)
+            withTimeout(5_000) {
+                while (!player.playWhenReady) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(10)
+                }
+            }
+            // Media3 不接管 USAGE_ALARM 的焦点：别的应用的音乐、播客要靠这把临时焦点压停。
+            val request = requireNotNull(audio.lastAudioFocusRequest).audioFocusRequest
+            assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT, request.focusGain)
+            assertEquals(android.media.AudioAttributes.USAGE_ALARM, request.audioAttributes.usage)
+            heldRequest = request
+        } finally {
+            controller.destroy()
+        }
+        assertSame("服务销毁时必须放弃闹铃焦点", heldRequest, audio.lastAbandonedAudioFocusRequest)
+        Unit
     }
 }
 

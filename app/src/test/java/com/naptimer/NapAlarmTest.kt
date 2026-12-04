@@ -101,6 +101,7 @@ class NapAlarmTest {
         } finally {
             release.countDown()
         }
+        Unit
     }
 
     @Test
@@ -125,6 +126,7 @@ class NapAlarmTest {
         assertTrue(notice!!.notification.extras.getString("android.text")!!.contains("暂停"))
         assertEquals(NapStatus.ACTIVE, store.current().status)
         NapAlarm.stop(context, "rebooted")
+        Unit
     }
 
     @Test
@@ -140,6 +142,7 @@ class NapAlarmTest {
         }
         assertEquals(NapStatus.ACTIVE, store.current().status)
         NapAlarm.stop(context, "pending-reboot")
+        Unit
     }
 
     @Test
@@ -172,6 +175,7 @@ class NapAlarmTest {
         assertEquals(endElapsed, recovered.endElapsed)
         assertTrue("endWall 必须随恢复一起写回，否则二次恢复会读到旧值", recovered.endWall > staleEndWall)
         NapAlarm.stop(context, "updated")
+        Unit
     }
 
     @Test
@@ -194,6 +198,7 @@ class NapAlarmTest {
         assertEquals(endElapsed, store.current().endElapsed)
         assertEquals(0, alarms(context).scheduledAlarms.size)
         NapAlarm.stop(context, "foreign")
+        Unit
     }
 
     @Test
@@ -206,6 +211,7 @@ class NapAlarmTest {
         assertEquals(NapStatus.ACTIVE, store.current().status)
         assertEquals(1, alarms(context).scheduledAlarms.size)
         NapAlarm.stop(context, "pending-reopen")
+        Unit
     }
 
     @Test
@@ -221,6 +227,7 @@ class NapAlarmTest {
         assertEquals(NapStatus.ACTIVE, store.current().status)
         assertEquals(endElapsed, alarms(context).scheduledAlarms.single().triggerAtTime)
         NapAlarm.stop(context, "active-lost")
+        Unit
     }
 
     @Test
@@ -248,6 +255,7 @@ class NapAlarmTest {
         val remaining = state.endElapsed - SystemClock.elapsedRealtime()
         assertTrue("remaining=$remaining", remaining in 240_000..300_000)
         NapAlarm.stop(context, state.id)
+        Unit
     }
 
     @Test
@@ -272,6 +280,7 @@ class NapAlarmTest {
         assertTrue("ringing extra", started.getBooleanExtra("ringing", false))
         assertEquals("alarm", started.getStringExtra("id"))
         NapAlarm.stop(context, "alarm")
+        Unit
     }
 
     @Test
@@ -290,6 +299,7 @@ class NapAlarmTest {
         val notifications = context.getSystemService(NotificationManager::class.java)
         assertEquals("nap_alarm_fallback", notifications.activeNotifications.single().notification.channelId)
         NapAlarm.stop(context, "unplayable")
+        Unit
     }
 
     @Test
@@ -350,6 +360,7 @@ class NapAlarmTest {
         assertEquals(NapStatus.ACTIVE, NapStore(context).current().status)
         assertEquals(1, alarms(context).scheduledAlarms.size)
         NapAlarm.stop(context, NapStore(context).current().id)
+        Unit
     }
 
     @Test
@@ -399,6 +410,7 @@ class NapAlarmTest {
             .single { it.id == NapAudioService.ALARM_ALERT_ID }
         assertEquals("nap_alarm_fallback", alert.notification.channelId)
         NapAlarm.stop(context, "current")
+        Unit
     }
 
     @Test
@@ -476,5 +488,63 @@ class NapAlarmTest {
         assertNull(NapAlarm.recoverSession(context))
         assertEquals(endElapsed, alarms(context).scheduledAlarms.single().triggerAtTime)
         NapAlarm.stop(context, "no-boot-count")
+        Unit
+    }
+
+    @Test
+    fun stoppingAnUnknownSessionIsANoOpNotAFailure() = runBlocking {
+        // 旧 id 或已空闲：正常空操作，不能被当成"停止失败"让界面留在错误提示里。
+        assertNull(NapAlarm.stop(RuntimeEnvironment.getApplication(), "no-such-session"))
+        Unit
+    }
+
+    @Test
+    fun updatedPackageWithAnExpiredSessionExplainsTheRealCause() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare("expired-update", 20, false, "calm", 1L, System.currentTimeMillis() - 60_000)
+        assertTrue(store.activate("expired-update"))
+
+        context.sendBroadcast(Intent(context, NapBootReceiver::class.java).setAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+        shadowOf(Looper.getMainLooper()).idle()
+        withTimeout(5_000) {
+            while (store.current().status != NapStatus.IDLE) delay(10)
+        }
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        val notice = withTimeout(5_000) {
+            while (notifications.activeNotifications.isEmpty()) delay(10)
+            notifications.activeNotifications.single()
+        }
+        val text = notice.notification.extras.getString("android.text")
+        assertTrue("升级安装不等于重启，文案要说清原因：$text", text!!.contains("应用升级期间已到点"))
+        assertFalse("没有重启就不能提重启：$text", text.contains("重启"))
+    }
+
+    @Test
+    fun updatedPackageWarnsThatMusicPausedWithoutMentioningReboot() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = NapStore(context)
+        store.prepare(
+            "updated-sound",
+            20,
+            true,
+            "calm",
+            SystemClock.elapsedRealtime() + 120_000,
+            System.currentTimeMillis() + 120_000,
+        )
+        assertTrue(store.activate("updated-sound"))
+
+        context.sendBroadcast(Intent(context, NapBootReceiver::class.java).setAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+        shadowOf(Looper.getMainLooper()).idle()
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        val notice = withTimeout(5_000) {
+            while (notifications.activeNotifications.isEmpty()) delay(10)
+            notifications.activeNotifications.singleOrNull()
+        }
+        // 升级恢复不自动续播助眠音乐，只留一条会话通知说明闹钟仍在。
+        assertEquals("应用升级后助眠音乐已暂停，闹钟仍在运行", notice!!.notification.extras.getString("android.text"))
+        assertEquals(NapStatus.ACTIVE, store.current().status)
+        NapAlarm.stop(context, "updated-sound")
+        Unit
     }
 }

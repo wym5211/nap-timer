@@ -163,28 +163,48 @@ object NapAlarm {
         return failure
     }
 
-    suspend fun stop(context: Context, id: String) = withContext(NonCancellable) {
+    /**
+     * 结束会话并落盘。返回 null 表示已结束，或本来就没有可停止的会话（旧 id / 已空闲）；
+     * 否则是可直接展示的失败提示——此时会话仍在进行中，调用方不能把它当成已停止。
+     */
+    suspend fun stop(context: Context, id: String): Problem? = withContext(NonCancellable) {
         sessionMutex.withLock { stopLocked(context, id) }
     }
 
-    private suspend fun stopLocked(context: Context, id: String) {
-        when (finishSafely(NapStore(context), id)) {
-            true -> cleanupSession(context, id)
+    private suspend fun stopLocked(context: Context, id: String): Problem? {
+        val store = NapStore(context)
+        return when (finishSafely(store, id)) {
+            true -> {
+                cleanupSession(context, id)
+                null
+            }
             null -> {
                 // 停止标记写不进磁盘时会话仍是进行中：保留闹钟与磁盘状态一致
                 // （取消闹钟会让下次恢复按 ACTIVE 重新排钟，用户明确停掉的午睡又会响）。
                 // 但响铃通知与亮屏锁属于瞬时表现，必须收掉：否则锁屏上会一直挂着用户
                 // 已按过停止的闹铃，兜底路径的 fallbackActive 又会抑制 onDestroy 的释放。
                 cleanupTransient(context, id)
+                val text = unsavedStopText(store)
                 try {
-                    NapAudioService.notifyMissed(context, "停止未能保存，闹钟仍会按时响铃，请重试停止", title = "停止失败")
+                    NapAudioService.notifyMissed(context, text, title = "停止失败")
                 } catch (_: RuntimeException) {
                     // 提示投递失败不改变会话仍在进行中的事实。
                 }
+                Problem(text)
             }
             // false：旧 id 或已空闲，没有可停止的会话，正常空操作，绝不能误报停止失败。
-            false -> Unit
+            false -> null
         }
+    }
+
+    /** 响铃中的会话闹钟已经响过，再说"仍会按时响铃"只会误导；读不到状态时按最坏情况提醒。 */
+    private suspend fun unsavedStopText(store: NapStore): String {
+        val ringing = try {
+            store.current().status == NapStatus.RINGING
+        } catch (_: IOException) {
+            false
+        }
+        return if (ringing) "停止未能保存，请重试停止" else "停止未能保存，闹钟仍会按时响铃，请重试停止"
     }
 
     /** 只收瞬时表现（亮屏锁、通知、服务），不动已排的系统闹钟。 */
@@ -417,6 +437,23 @@ object NapAlarm {
         return if (remaining > 0) nowElapsed + remaining else null
     }
 
+    /** 开机与升级共用的三句提示，只差在原因上：升级安装不会重启设备，对用户说"重启"是误导。 */
+    private data class RecoveryTexts(val expired: String, val failed: String, val audioPaused: String)
+
+    private fun recoveryTexts(reason: BootReason): RecoveryTexts =
+        when (reason) {
+            BootReason.REBOOT -> RecoveryTexts(
+                expired = "设备重启期间已到点，本次未能响铃",
+                failed = "重启后未能恢复闹钟，请重新设置",
+                audioPaused = "设备重启后助眠音乐已暂停，闹钟仍在运行",
+            )
+            BootReason.PACKAGE_UPDATED -> RecoveryTexts(
+                expired = "应用升级期间已到点，本次未能响铃",
+                failed = "升级后未能恢复闹钟，请重新设置",
+                audioPaused = "应用升级后助眠音乐已暂停，闹钟仍在运行",
+            )
+        }
+
     suspend fun recoverAfterBoot(context: Context, reason: BootReason): Unit = withContext(NonCancellable) {
         sessionMutex.withLock {
             val store = NapStore(context)
@@ -439,17 +476,18 @@ object NapAlarm {
             when (state.status) {
                 NapStatus.ACTIVE, NapStatus.PENDING -> {
                     val target = bootTarget(context, state, reason)
+                    val texts = recoveryTexts(reason)
                     if (target == null) {
-                        finishAndNotify(context, store, state.id, "设备重启期间已到点，本次未能响铃")
+                        finishAndNotify(context, store, state.id, texts.expired)
                     } else {
                         restoreAlarm(
                             context = context,
                             store = store,
                             state = state,
                             targetElapsed = target,
-                            failedText = "重启后未能恢复闹钟，请重新设置",
+                            failedText = texts.failed,
                             restoreAudio = false,
-                            silentText = if (state.sound) "设备重启后助眠音乐已暂停，闹钟仍在运行" else "静音午睡中",
+                            silentText = if (state.sound) texts.audioPaused else "静音午睡中",
                             prefix = "闹钟已恢复，但",
                         )
                     }

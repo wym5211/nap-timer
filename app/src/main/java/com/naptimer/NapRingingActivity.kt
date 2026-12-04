@@ -1,12 +1,12 @@
 package com.naptimer
 
-import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -47,7 +47,13 @@ class NapRingingActivity : ComponentActivity() {
         val id = intent.getStringExtra(NapAudioService.EXTRA_SESSION_ID).orEmpty()
         setContent {
             MaterialTheme {
-                RingingScreen(applicationContext, id) { finish() }
+                RingingScreen(
+                    context = applicationContext,
+                    intentId = id,
+                    onFinished = { finish() },
+                    // 结束标记没写进磁盘时页面要留下当重试入口，但不能继续强制常亮。
+                    onUnsaved = { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) },
+                )
             }
         }
     }
@@ -56,6 +62,8 @@ class NapRingingActivity : ComponentActivity() {
         // 官方推荐用 FLAG_KEEP_SCREEN_ON 保持亮屏；setTurnScreenOn 只负责启动这一刻。
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            // 不要 requestDismissKeyguard：锁屏设有 PIN/图案/密码时，它会拉起系统的解锁界面，
+            // 反而盖住「关闭闹钟」。setShowWhenLocked 本身就足以让这一页盖在锁屏上。
             setShowWhenLocked(true)
             setTurnScreenOn(true)
         } else {
@@ -65,18 +73,32 @@ class NapRingingActivity : ComponentActivity() {
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
             )
         }
-        getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
     }
 }
 
 @Composable
-private fun RingingScreen(context: Context, intentId: String, onFinished: () -> Unit) {
+private fun RingingScreen(
+    context: Context,
+    intentId: String,
+    onFinished: () -> Unit,
+    onUnsaved: () -> Unit,
+) {
     val store = remember { NapStore(context.applicationContext) }
     val load = store.state.collectAsState(initial = null).value
     val snapshot = (load as? NapStateLoad.Loaded)?.state
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    val id = intentId.ifEmpty { snapshot?.id.orEmpty() }
+    // 以磁盘上正在响铃的会话为准：singleTop 复用实例时，Intent 带来的可能是上一次会话的 id。
+    val id = if (snapshot != null && snapshot.status == NapStatus.RINGING) snapshot.id else intentId
+
+    // 返回键只会关掉这一页，闹铃照响，锁屏上就只剩通知；没有贪睡，离开这一页没有意义。
+    BackHandler {}
+
+    /** 没能确认会话已结束：页面留着让用户重试，同时放开常亮，交给系统正常的熄屏超时。 */
+    fun stopUnconfirmed(message: String) {
+        onUnsaved()
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
 
     LaunchedEffect(load) {
         // 读失败时不能认定会话已结束：锁屏上的关闭入口必须保留到状态能确认为止。
@@ -97,10 +119,11 @@ private fun RingingScreen(context: Context, intentId: String, onFinished: () -> 
             busy = true
             scope.launch {
                 try {
-                    NapAlarm.stop(context.applicationContext, id)
-                    onFinished()
+                    // 写盘失败不抛异常而是返回提示：会话还在进行中，这一页不能关。
+                    val problem = NapAlarm.stop(context.applicationContext, id)
+                    if (problem == null) onFinished() else stopUnconfirmed(problem.message)
                 } catch (_: Exception) {
-                    Toast.makeText(context, "停止失败，请重试", Toast.LENGTH_LONG).show()
+                    stopUnconfirmed("停止失败，请重试")
                 } finally {
                     busy = false
                 }

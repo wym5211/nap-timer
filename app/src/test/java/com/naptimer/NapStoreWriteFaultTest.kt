@@ -67,7 +67,7 @@ class NapStoreWriteFaultTest {
         f.delete()
         f.mkdirs()
 
-        NapAlarm.stop(context, id)
+        val problem = NapAlarm.stop(context, id)
 
         // 磁盘仍是进行中，闹钟必须保留，否则用户明确停掉的午睡会在原定时间再次响铃。
         assertEquals(
@@ -75,10 +75,13 @@ class NapStoreWriteFaultTest {
             1,
             shadowOf(context.getSystemService(AlarmManager::class.java)).scheduledAlarms.size,
         )
+        // 调用方只凭返回值决定页面去留：没保存成功必须如实返回，不能被当成已停止。
+        assertEquals("停止未能保存，闹钟仍会按时响铃，请重试停止", problem?.message)
         val notice = context.getSystemService(NotificationManager::class.java).activeNotifications
             .firstOrNull { it.notification.extras.getString("android.title") == "停止失败" }
         assertTrue("停止失败必须留下重试提示", notice != null)
         assertEquals("nap_info", notice!!.notification.channelId)
+        assertEquals("通知与返回的提示必须是同一句话", problem!!.message, notice.notification.extras.getString("android.text"))
     }
 
     @Test
@@ -135,8 +138,10 @@ class NapStoreWriteFaultTest {
         f.delete()
         f.mkdirs()
 
-        NapAlarm.stop(context, id)
+        val problem = NapAlarm.stop(context, id)
 
+        // 闹铃已经响过，再说"仍会按时响铃"只会误导。
+        assertEquals("停止未能保存，请重试停止", problem?.message)
         assertEquals(
             "写盘失败时闹钟仍要与磁盘的 RINGING 保持一致，不能被取消",
             1,
@@ -207,7 +212,7 @@ class NapStoreWriteFaultTest {
         // 只失败一次：finishSafely 的重试必须让停止走完整的成功收尾，而不是降级成
         // "停止未保存" 的保留闹钟分支。删掉重试逻辑这条用例就会失败。
         NapStore.transientFinishFailures.set(1)
-        NapAlarm.stop(context, id)
+        assertNull("重试成功后不得向调用方报停止失败", NapAlarm.stop(context, id))
 
         assertEquals("瞬时写故障重试成功后必须落到 IDLE", NapStatus.IDLE, store.current().status)
         assertEquals("重试成功后要按正常停止流程取消闹钟", 0, alarms.scheduledAlarms.size)

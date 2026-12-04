@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -38,6 +40,8 @@ open class NapAudioService : Service() {
     private var activeSleepSoundRes = 0
     // 走兜底通知时锁归兜底路径所有，onDestroy 不能把它顺手放掉。
     private var fallbackActive = false
+    /** 响铃期间手动持有的音频焦点，null 表示当前没在为闹铃持有焦点。 */
+    private var alarmFocus: AudioFocusRequest? = null
 
     /**
      * 单独留一个可覆写的入口，便于单测模拟 Android 12+ 在 Service.startForeground()
@@ -66,23 +70,51 @@ open class NapAudioService : Service() {
         stopSelf()
     }
 
+    /**
+     * Media3 只为 USAGE_MEDIA / USAGE_GAME 自动接管焦点，闹铃得自己申请，否则别的应用
+     * 正在放的音乐、播客会跟闹铃混在一起。申请的是临时焦点：停止时放弃，对方可以自己恢复。
+     */
+    private fun acquireAlarmFocus() {
+        if (alarmFocus != null) return
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            // 闹铃不因焦点变化而停或变小：它必须响到用户关闭为止。
+            .setOnAudioFocusChangeListener { }
+            .setWillPauseWhenDucked(false)
+            .build()
+        getSystemService(AudioManager::class.java).requestAudioFocus(request)
+        alarmFocus = request
+    }
+
+    private fun releaseAlarmFocus() {
+        alarmFocus?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
+        alarmFocus = null
+    }
+
     // START_REDELIVER_INTENT 让进程被杀后系统用原 intent 重建服务（响铃不至于无声死掉）。
     // 会话状态以 DataStore 为准，重投的 intent 仍会走下面的严格读校验；收尾一律用无参
     // stopSelf()，不受"旧 startId 已被新请求取代"影响，generation 保证只有最新请求会收尾。
+    // isRinging / sessionId 描述的是"服务现在确认在为哪个会话做什么"，只在请求通过校验后
+    // 才改写：它们决定 onDestroy 放不放亮屏锁，一个还没被证明有效的请求不能先把它们改掉。
     override fun onStartCommand(intent: Intent?, flags: Int, _startId: Int): Int {
         val id = intent?.getStringExtra(EXTRA_SESSION_ID) ?: run {
             stopSelf()
             return START_NOT_STICKY
         }
         val ringing = intent.getBooleanExtra(EXTRA_RINGING, false)
-        isRinging = ringing
-        sessionId = id
         val request = ++generation
         // full-screen intent 只在通知首次投递时触发。先撤掉上一次响铃留下的通知，
         // 保证下面这次 startForeground 是一次新的 post，而不是对旧通知的更新。
         if (ringing) cancelAlarmNotifications(this)
         val manager = getSystemService(NotificationManager::class.java)
         try {
+            // 前台通知必须在这里就发：startForegroundService() 之后系统留给 startForeground()
+            // 的时间很短，等不了下面的读盘校验。通知内容先按新请求发，校验后再按结果更正。
             beginForeground(
                 if (ringing) ALARM_NOTIFICATION_ID else NOTIFICATION_ID,
                 serviceNotification(this, id, ringing),
@@ -101,7 +133,9 @@ open class NapAudioService : Service() {
             val state = try {
                 NapStore(applicationContext).current()
             } catch (_: IOException) {
-                if (request == generation) {
+                // 读失败时无法判断这个请求是否有效。正在为同一会话响铃的服务保持原状，
+                // 否则一个过期的助眠请求就能把闹铃带停；其余情况维持原有的兜底。
+                if (request == generation && !(isRinging && sessionId == id)) {
                     if (ringing) {
                         // 读失败时会话大概率仍在 RINGING：静默自停会让锁屏上的闹钟
                         // 无声无通知地死掉。走与 ring() claimAlarm 失败相同的系统闹铃兜底，
@@ -113,21 +147,36 @@ open class NapAudioService : Service() {
                 }
                 return@launch
             }
-            val expected = if (ringing) NapStatus.RINGING else NapStatus.ACTIVE
             if (request != generation) return@launch
-            if (state.id != id || state.status != expected || (!ringing && !state.sound)) {
-                if (ringing) {
-                    cancelAlarmNotifications(this@NapAudioService)
-                    isRinging = false
-                }
+            // 助眠请求发出后才到点、被闹铃追上时，读到的同一会话已是 RINGING。磁盘是唯一事实：
+            // 直接转成响铃，而不是当无效请求 stopSelf()——那会把紧随其后的响铃请求
+            // 落在一个正在销毁的实例上，到点就没有声音。
+            val ring = ringing || (state.id == id && state.status == NapStatus.RINGING)
+            val expected = if (ring) NapStatus.RINGING else NapStatus.ACTIVE
+            if (state.id != id || state.status != expected || (!ring && !state.sound)) {
+                if (ringing) cancelAlarmNotifications(this@NapAudioService)
                 stopSelf()
                 return@launch
             }
-            val soundResource = if (ringing) R.raw.alarm else SleepSound.fromId(state.soundId).resId
-            if (ringing) {
+            sessionId = id
+            isRinging = ring
+            val soundResource = if (ring) R.raw.alarm else SleepSound.fromId(state.soundId).resId
+            if (ring) {
                 activeSleepSessionId = ""
                 activeSleepSoundRes = 0
                 manager.cancel(NOTIFICATION_ID)
+                // 被闹铃追上的助眠请求，入口处先按"正在午睡"发过前台通知，这里换成响铃的那份。
+                if (!ringing) {
+                    try {
+                        beginForeground(
+                            ALARM_NOTIFICATION_ID,
+                            serviceNotification(this@NapAudioService, id, ringing = true),
+                        )
+                    } catch (_: RuntimeException) {
+                        handlePlaybackError()
+                        return@launch
+                    }
+                }
                 // full-screen intent 必须由 NotificationManager.notify() 单独投递：挂在
                 // startForeground() 上的通知走前台服务通道，系统不会为它拉起全屏 Activity，
                 // 锁屏就只剩一条不亮屏的 heads-up。仅在状态校验通过后投递，避免竞态遗留。
@@ -145,17 +194,19 @@ open class NapAudioService : Service() {
                 activeSleepSoundRes = soundResource
             }
             val attributes = AudioAttributes.Builder()
-                .setUsage(if (ringing) C.USAGE_ALARM else C.USAGE_MEDIA)
+                .setUsage(if (ring) C.USAGE_ALARM else C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build()
-            // ExoPlayer 不支持为 USAGE_ALARM 自动管理音频焦点。
-            player.setAudioAttributes(attributes, !ringing)
-            if (ringing) player.stop()
+            // Media3 只为 USAGE_MEDIA / USAGE_GAME 自动接管焦点，USAGE_ALARM 传 true 会直接抛异常；
+            // 闹铃的焦点在播放开始后手动申请。
+            player.setAudioAttributes(attributes, !ring)
+            if (ring) player.stop()
             player.setMediaItem(MediaItem.fromUri(Uri.parse("android.resource://$packageName/$soundResource")))
             player.volume = 1f
             player.repeatMode = Player.REPEAT_MODE_ONE
             player.prepare()
             player.play()
+            if (ring) acquireAlarmFocus()
         }
         return START_REDELIVER_INTENT
     }
@@ -165,6 +216,7 @@ open class NapAudioService : Service() {
     override fun onDestroy() {
         scope.cancel()
         player.release()
+        releaseAlarmFocus()
         // 服务被系统杀掉时声音也没了，别让屏幕继续亮着；正常关闭时 NapAlarm.stop 已先释放。
         // 但前台服务/播放失败走兜底通知时，锁是 notifyFailure() 刚申请的，屏幕刚亮就释放
         // 会让兜底自我抵消；这把锁由 NapAlarm.stop() 或锁自身超时来收尾。
@@ -327,19 +379,24 @@ open class NapAudioService : Service() {
             manager.cancel(ALARM_ALERT_ID)
         }
 
-        /** 服务起不来或播放出错时的告警：必须自带关闭入口，不能只留一条纯文字通知。 */
+        /**
+         * 服务起不来或播放出错时的告警：必须自带关闭入口，不能只留一条纯文字通知。
+         * 响铃兜底是服务起不来时唯一的关闭入口，必须常驻、不能被顺手滑掉；助眠播放失败
+         * 不影响已经排好的闹钟，只是一条普通提醒，不该占用闹钟的高优先级渠道。
+         */
         fun notifyFailure(context: Context, id: String, ringing: Boolean = true) {
             createChannels(context)
             // 服务起不来时没有 Activity 会帮忙亮屏，兜底通知自己也要能点亮屏幕。
             if (ringing) NapScreenWake.acquire(context)
-            val builder = NotificationCompat.Builder(context, if (ringing) FALLBACK_CHANNEL else ALARM_CHANNEL)
+            val builder = NotificationCompat.Builder(context, if (ringing) FALLBACK_CHANNEL else INFO_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                 .setContentTitle(if (ringing) "午睡结束" else "助眠音乐无法播放")
                 .setContentText(if (ringing) "闹铃无法播放，已改用系统闹铃声音提示" else "闹钟仍已设置，请打开应用查看")
                 .setContentIntent(openPendingIntent(context, id, ringing))
                 .setCategory(if (ringing) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (ringing) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(ringing)
                 .addAction(
                     R.drawable.ic_notification_stop,
                     if (ringing) "关闭闹钟" else "停止午睡",
